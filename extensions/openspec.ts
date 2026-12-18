@@ -18,23 +18,116 @@
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { spawn } from "child_process";
 import * as path from "path";
 import * as fs from "fs";
 
 const OS = "openspec";
+const RUN_TIMEOUT_MS = 30000;
+
+/**
+ * Shown when the OpenSpec CLI cannot be resolved up front. This must be an
+ * explicit message: pi's exec() spawns with shell:false, cannot resolve
+ * npm-global .cmd shims on Windows, and swallows the ENOENT — which used to
+ * render as an empty "Error: ".
+ */
+const CLI_NOT_FOUND =
+    "OpenSpec CLI not found on PATH. Install it with: npm install -g @fission-ai/openspec";
 
 function stripAnsi(s: string): string {
     return s.replace(/\u001b\[[0-9;]*m/g, "").trim();
 }
 
+/** Resolve the `openspec` executable on PATH without spawning a process. */
+function findCli(): string | null {
+    const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+    const exts =
+        process.platform === "win32"
+            ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
+            : [""];
+    for (const dir of dirs) {
+        for (const ext of exts) {
+            const cand = path.join(dir, OS + ext);
+            try {
+                fs.accessSync(cand, fs.constants.X_OK);
+                if (fs.statSync(cand).isFile()) return cand;
+            } catch {
+                /* keep looking */
+            }
+        }
+    }
+    return null;
+}
+
+interface CliResult {
+    code: number;
+    stdout: string;
+    stderr: string;
+}
+
+/** Quote a single argument for a cmd.exe command line. */
+function quoteForCmd(arg: string): string {
+    if (arg === "") return '""';
+    if (!/[\s"^&|<>()]/.test(arg)) return arg;
+    return '"' + arg.replace(/"/g, '""') + '"';
+}
+
+/**
+ * Windows: pi.exec spawns with shell:false and cannot execute npm-global .cmd
+ * shims. Route through `cmd.exe /d /s /c` so `openspec` resolves exactly like
+ * in a normal shell; the whole command line is passed verbatim with outer
+ * quotes that cmd /s strips (the cross-spawn pattern).
+ */
+function runViaCmd(args: string[], cwd: string, timeoutMs: number): Promise<CliResult> {
+    return new Promise((resolve) => {
+        const line = [OS, ...args].map(quoteForCmd).join(" ");
+        const child = spawn("cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
+            cwd,
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const settle = (code: number) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolve({ code, stdout, stderr });
+        };
+        timer = setTimeout(() => {
+            child.kill();
+            setTimeout(() => child.kill("SIGKILL"), 5000);
+        }, timeoutMs);
+        child.stdout?.on("data", (d) => { stdout += d.toString(); });
+        child.stderr?.on("data", (d) => { stderr += d.toString(); });
+        child.on("error", () => settle(-1));
+        child.on("close", (code) => settle(code ?? -1));
+    });
+}
+
 async function run(pi: ExtensionAPI, args: string[], cwd: string): Promise<string> {
+    if (!findCli()) return CLI_NOT_FOUND;
     try {
-        const result = await pi.exec(OS, args, { timeout: 30000, cwd });
+        const result: CliResult =
+            process.platform === "win32"
+                ? await runViaCmd(args, cwd, RUN_TIMEOUT_MS)
+                : await pi.exec(OS, args, { timeout: RUN_TIMEOUT_MS, cwd });
         const out = stripAnsi(result.stdout || "");
         const err = stripAnsi(result.stderr || "");
-        return result.code !== 0 ? `Error: ${err || out}` : out || "(no output)";
+        if (result.code !== 0) {
+            const detail = err || out;
+            if (detail) return `Error: ${detail}`;
+            // pi's exec swallows launch failures (e.g. ENOENT) into a nonzero
+            // code with empty streams — never surface an empty error message.
+            return `Error: openspec exited with code ${result.code} and no output. If the CLI is missing, install it with: npm install -g @fission-ai/openspec`;
+        }
+        return out || "(no output)";
     } catch (e: any) {
-        return `openspec error: ${e.message}`;
+        if (e && /ENOENT/.test(String(e?.message || e))) return CLI_NOT_FOUND;
+        return `openspec error: ${e?.message ?? String(e)}`;
     }
 }
 
@@ -55,9 +148,9 @@ function findOpenSpecRoot(cwd: string): string | null {
 /** Check whether cwd is inside a registered OpenSpec store. */
 async function findStoreId(pi: ExtensionAPI, cwd: string): Promise<string | null> {
     try {
-        const result = await pi.exec(OS, ["store", "list", "--json"], { timeout: 10000, cwd });
-        if (result.code !== 0) return null;
-        const data = JSON.parse(result.stdout || "{}");
+        // Route through run() so the Windows cmd.exe spawn and the missing-CLI
+        // message apply here too (JSON parse fails on any error text -> null).
+        const data = JSON.parse(await run(pi, ["store", "list", "--json"], cwd));
         const stores = data.stores || [];
         const abs = path.resolve(cwd);
         for (const s of stores) {
@@ -266,7 +359,7 @@ export default function (pi: ExtensionAPI) {
             }
         }
 
-        if (!contextText || contextText.startsWith("Error:")) return {};
+        if (!contextText || contextText.startsWith("Error:") || contextText === CLI_NOT_FOUND) return {};
 
         return {
             systemPrompt: event.systemPrompt + "\n\n[OpenSpec context]\n" + contextText,
